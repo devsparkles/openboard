@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 
 use crate::error::CoreError;
-use crate::model::{Lane, Module, Priority, Project, TaskItem, TaskKind, TaskLabel, TaskStatus};
+use crate::model::{Lane, Module, NewProject, Priority, Project, TaskItem, TaskKind, TaskLabel, TaskStatus};
 use crate::store::ProjectStore;
 
 const AGENTS_MD: &str = include_str!("../../AGENTS.md");
@@ -128,6 +128,83 @@ pub const TOOLS: &[Tool] = &[
         description: "Bring an archived work item back to the board, in the lane it left.",
         schema: || json!({ "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] }),
     },
+    Tool {
+        name: "create_project",
+        description: "Create a project with the lanes Backlog, To Do, In Progress, and Done. key is optional: a free one is picked from the name.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "key": { "type": "string", "description": "2 to 5 letters, like WEB" },
+                    "color": { "type": "string", "enum": LABEL_COLORS }
+                },
+                "required": ["name"]
+            })
+        },
+    },
+    Tool {
+        name: "create_label",
+        description: "Add a label to a project. Names are unique in a project, case ignored. color is optional: the next one in the palette.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Project key, like WEB" },
+                    "name": { "type": "string" },
+                    "color": { "type": "string", "enum": LABEL_COLORS }
+                },
+                "required": ["project", "name"]
+            })
+        },
+    },
+    Tool {
+        name: "update_label",
+        description: "Rename or recolor a label. Its work items keep it.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Project key, like WEB" },
+                    "name": { "type": "string", "description": "The label's current name" },
+                    "new_name": { "type": "string" },
+                    "color": { "type": "string", "enum": LABEL_COLORS }
+                },
+                "required": ["project", "name"]
+            })
+        },
+    },
+    Tool {
+        name: "create_module",
+        description: "Add a module (a group of work items, like an epic) to a project. Names are unique in a project, case ignored.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Project key, like WEB" },
+                    "name": { "type": "string" },
+                    "description": { "type": "string" }
+                },
+                "required": ["project", "name"]
+            })
+        },
+    },
+    Tool {
+        name: "update_module",
+        description: "Rename a module or change its description. Its work items stay in it.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Project key, like WEB" },
+                    "name": { "type": "string", "description": "The module's current name" },
+                    "new_name": { "type": "string" },
+                    "description": { "type": "string" }
+                },
+                "required": ["project", "name"]
+            })
+        },
+    },
 ];
 
 /// Runs one tool. `delete_task` is here too, for the command; MCP clients don't see it.
@@ -143,6 +220,11 @@ pub fn call(store: &Arc<ProjectStore>, tool: &str, args: &Value) -> Result<Value
         "archive_task" => archive_task(store, &args),
         "restore_task" => restore_task(store, &args),
         "delete_task" => delete_task(store, &args),
+        "create_project" => create_project(store, &args),
+        "create_label" => create_label(store, &args),
+        "update_label" => update_label(store, &args),
+        "create_module" => create_module(store, &args),
+        "update_module" => update_module(store, &args),
         other => Err(CoreError::invalid(format!("Unknown tool '{other}'."))),
     }
 }
@@ -305,7 +387,8 @@ fn project_by_key(store: &ProjectStore, key: &str) -> Result<Project, CoreError>
         .ok_or_else(|| {
             let keys: Vec<String> =
                 projects.iter().filter(|p| !p.archived).map(|p| format!("{} ({})", p.key, p.name)).collect();
-            let known = if keys.is_empty() { "none yet; create one in the app".to_string() } else { keys.join(", ") };
+            let known =
+                if keys.is_empty() { "none yet; create one with create_project".to_string() } else { keys.join(", ") };
             CoreError::invalid(format!("No project '{key}'. Projects: {known}."))
         })
 }
@@ -340,23 +423,135 @@ fn parse_kind(text: &str) -> Result<TaskKind, CoreError> {
         .ok_or_else(|| CoreError::invalid(format!("Type '{text}' is not one of task, bug, feature, improvement.")))
 }
 
+/// The colors labels and projects take, as the app names them.
+pub const LABEL_COLORS: [&str; 10] =
+    ["indigo", "blue", "teal", "green", "yellow", "orange", "red", "pink", "purple", "gray"];
+
+fn project_json(store: &ProjectStore, project: Project) -> Result<Value, CoreError> {
+    let context = Context::load(store, project)?;
+    let tasks = store.tasks(context.project.id.clone())?;
+    let open = tasks.iter().filter(|task| task.status != TaskStatus::Done).count();
+    Ok(json!({
+        "key": context.project.key,
+        "name": context.project.name,
+        "open_tasks": open,
+        "done_tasks": tasks.len() - open,
+        "lanes": context.lanes.iter().map(|lane| json!({ "name": lane.name, "status": lane.status.as_str() })).collect::<Vec<_>>(),
+        "labels": context.labels.iter().map(|label| label.name.clone()).collect::<Vec<_>>(),
+        "modules": context.modules.iter().map(|module| module.name.clone()).collect::<Vec<_>>(),
+    }))
+}
+
 fn list_projects(store: &ProjectStore) -> Result<Value, CoreError> {
-    let mut projects = Vec::new();
-    for project in store.projects(false)? {
-        let context = Context::load(store, project)?;
-        let tasks = store.tasks(context.project.id.clone())?;
-        let open = tasks.iter().filter(|task| task.status != TaskStatus::Done).count();
-        projects.push(json!({
-            "key": context.project.key,
-            "name": context.project.name,
-            "open_tasks": open,
-            "done_tasks": tasks.len() - open,
-            "lanes": context.lanes.iter().map(|lane| json!({ "name": lane.name, "status": lane.status.as_str() })).collect::<Vec<_>>(),
-            "labels": context.labels.iter().map(|label| label.name.clone()).collect::<Vec<_>>(),
-            "modules": context.modules.iter().map(|module| module.name.clone()).collect::<Vec<_>>(),
-        }));
-    }
+    let projects = store
+        .projects(false)?
+        .into_iter()
+        .map(|project| project_json(store, project))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(json!(projects))
+}
+
+fn parse_color(text: Option<String>) -> Result<Option<String>, CoreError> {
+    let Some(text) = text.map(|text| text.trim().to_lowercase()).filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    if LABEL_COLORS.contains(&text.as_str()) {
+        Ok(Some(text))
+    } else {
+        Err(CoreError::invalid(format!("Color '{text}' is not one of {}.", LABEL_COLORS.join(", "))))
+    }
+}
+
+fn create_project(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let name = args.required("name")?;
+    if let Some(taken) =
+        store.projects(true)?.into_iter().find(|project| project.name.eq_ignore_ascii_case(name.trim()))
+    {
+        return Err(CoreError::invalid(format!("A project named '{}' already exists ({}).", taken.name, taken.key)));
+    }
+    let mut draft = NewProject::named(name);
+    draft.key = args.text("key").unwrap_or_default();
+    draft.color = parse_color(args.text("color"))?.unwrap_or_default();
+    let project = store.create_project_from(draft)?;
+    project_json(store, project)
+}
+
+impl Context {
+    fn refuse_taken(&self, kind: &str, name: &str, taken: bool) -> Result<(), CoreError> {
+        if taken {
+            Err(CoreError::invalid(format!("{} already has a {kind} named '{}'.", self.project.key, name.trim())))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn label(&self, name: &str) -> Result<&TaskLabel, CoreError> {
+        let id = self.label_ids(&[name.to_string()])?.remove(0);
+        Ok(self.labels.iter().find(|label| label.id == id).expect("label_ids returns known ids"))
+    }
+
+    fn module(&self, name: &str) -> Result<&Module, CoreError> {
+        let id = self.module_id(name)?.ok_or_else(|| CoreError::invalid("'name' is required."))?;
+        Ok(self.modules.iter().find(|module| module.id == id).expect("module_id returns known ids"))
+    }
+}
+
+fn label_json(label: &TaskLabel) -> Value {
+    json!({ "name": label.name, "color": label.color })
+}
+
+fn module_json(module: &Module) -> Value {
+    json!({ "name": module.name, "description": module.description })
+}
+
+fn create_label(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let context = Context::load(store, project_by_key(store, &args.required("project")?)?)?;
+    let name = args.required("name")?;
+    context.refuse_taken("label", &name, context.labels.iter().any(|l| l.name.eq_ignore_ascii_case(name.trim())))?;
+    let color = parse_color(args.text("color"))?
+        .unwrap_or_else(|| LABEL_COLORS[context.labels.len() % LABEL_COLORS.len()].to_string());
+    Ok(label_json(&store.create_label(context.project.id.clone(), name.trim().to_string(), color)?))
+}
+
+fn update_label(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let context = Context::load(store, project_by_key(store, &args.required("project")?)?)?;
+    let label = context.label(&args.required("name")?)?.clone();
+    let new_name = args.text("new_name").map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    if let Some(new_name) = &new_name {
+        let taken = context.labels.iter().any(|l| l.id != label.id && l.name.eq_ignore_ascii_case(new_name));
+        context.refuse_taken("label", new_name, taken)?;
+    }
+    let color = parse_color(args.text("color"))?;
+    let updated = TaskLabel {
+        name: new_name.unwrap_or_else(|| label.name.clone()),
+        color: color.unwrap_or_else(|| label.color.clone()),
+        ..label
+    };
+    Ok(label_json(&store.update_label(updated)?))
+}
+
+fn create_module(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let context = Context::load(store, project_by_key(store, &args.required("project")?)?)?;
+    let name = args.required("name")?;
+    context.refuse_taken("module", &name, context.modules.iter().any(|m| m.name.eq_ignore_ascii_case(name.trim())))?;
+    let description = args.text("description").unwrap_or_default();
+    Ok(module_json(&store.create_module(context.project.id.clone(), name.trim().to_string(), description)?))
+}
+
+fn update_module(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let context = Context::load(store, project_by_key(store, &args.required("project")?)?)?;
+    let module = context.module(&args.required("name")?)?.clone();
+    let new_name = args.text("new_name").map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    if let Some(new_name) = &new_name {
+        let taken = context.modules.iter().any(|m| m.id != module.id && m.name.eq_ignore_ascii_case(new_name));
+        context.refuse_taken("module", new_name, taken)?;
+    }
+    let updated = Module {
+        name: new_name.unwrap_or_else(|| module.name.clone()),
+        description: args.text("description").unwrap_or_else(|| module.description.clone()),
+        ..module
+    };
+    Ok(module_json(&store.update_module(updated)?))
 }
 
 fn list_tasks(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
@@ -684,6 +879,23 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
             options.insert("id".into(), json!(positional[0]));
             if command == "archive" { "archive_task" } else { "restore_task" }
         }
+        "new-project" => {
+            need(1, "new-project <NAME> [--key WEB] [--color blue]")?;
+            options.insert("name".into(), json!(positional.join(" ")));
+            "create_project"
+        }
+        "add-label" | "add-module" => {
+            need(2, &format!("{command} <PROJECT> <NAME> [--color …] [--description …]"))?;
+            options.insert("project".into(), json!(positional[0]));
+            options.insert("name".into(), json!(positional[1..].join(" ")));
+            if command == "add-label" { "create_label" } else { "create_module" }
+        }
+        "edit-label" | "edit-module" => {
+            need(2, &format!("{command} <PROJECT> <NAME> [--new-name …] [--color …] [--description …]"))?;
+            options.insert("project".into(), json!(positional[0]));
+            options.insert("name".into(), json!(positional[1..].join(" ")));
+            if command == "edit-label" { "update_label" } else { "update_module" }
+        }
         "delete" => {
             need(1, "delete <ID> --yes")?;
             if options.remove("yes").is_none() {
@@ -812,6 +1024,67 @@ mod tests {
     }
 
     #[test]
+    fn agents_create_projects_labels_and_modules() {
+        let store = store();
+        let project =
+            run(&store, "create_project", json!({ "name": "Mobile", "key": "app", "color": "Teal" })).unwrap();
+        assert_eq!((project["key"].as_str(), project["name"].as_str()), (Some("APP"), Some("Mobile")));
+        assert_eq!(project["lanes"].as_array().unwrap().len(), 4);
+        assert!(run(&store, "create_project", json!({ "name": "mobile" })).is_err(), "names are unique");
+        assert!(run(&store, "create_project", json!({ "name": "Other", "key": "APP" })).is_err(), "keys are unique");
+        assert!(run(&store, "create_project", json!({ "name": "Other", "color": "beige" })).is_err());
+
+        let label = run(&store, "create_label", json!({ "project": "APP", "name": " iOS " })).unwrap();
+        assert_eq!(label, json!({ "name": "iOS", "color": "indigo" }));
+        assert!(run(&store, "create_label", json!({ "project": "APP", "name": "ios" })).is_err());
+        let label = run(
+            &store,
+            "update_label",
+            json!({ "project": "APP", "name": "ios", "new_name": "Apple", "color": "gray" }),
+        )
+        .unwrap();
+        assert_eq!(label, json!({ "name": "Apple", "color": "gray" }));
+
+        let module =
+            run(&store, "create_module", json!({ "project": "APP", "name": "Player", "description": "Playback" }))
+                .unwrap();
+        assert_eq!(module, json!({ "name": "Player", "description": "Playback" }));
+        assert!(run(&store, "create_module", json!({ "project": "APP", "name": "player" })).is_err());
+        run(
+            &store,
+            "create_task",
+            json!({ "project": "APP", "title": "Seek bar", "module": "Player", "labels": ["Apple"] }),
+        )
+        .unwrap();
+        let module =
+            run(&store, "update_module", json!({ "project": "APP", "name": "player", "new_name": "Lecteur" })).unwrap();
+        assert_eq!(module, json!({ "name": "Lecteur", "description": "Playback" }));
+        let task = run(&store, "get_task", json!({ "id": "APP-1" })).unwrap();
+        assert_eq!((task["module"].as_str(), task["labels"].clone()), (Some("Lecteur"), json!(["Apple"])));
+        assert!(run(&store, "update_module", json!({ "project": "APP", "name": "Nope" })).is_err());
+
+        let projects = run(&store, "list_projects", json!({})).unwrap();
+        let app = projects.as_array().unwrap().iter().find(|p| p["key"] == "APP").unwrap();
+        assert_eq!((app["labels"].clone(), app["modules"].clone()), (json!(["Apple"]), json!(["Lecteur"])));
+
+        assert_eq!(
+            parse_command(&argv("add-module|APP|Release v1|--description|First")).unwrap(),
+            Command::Tool("create_module", json!({ "project": "APP", "name": "Release v1", "description": "First" }))
+        );
+        assert_eq!(
+            parse_command(&argv("edit-label|APP|Apple|--new-name|iOS|--color|blue")).unwrap(),
+            Command::Tool(
+                "update_label",
+                json!({ "project": "APP", "name": "Apple", "new_name": "iOS", "color": "blue" })
+            )
+        );
+        assert_eq!(
+            parse_command(&argv("new-project|Halo|--key|HAL")).unwrap(),
+            Command::Tool("create_project", json!({ "name": "Halo", "key": "HAL" }))
+        );
+    }
+
+    #[test]
     fn bad_names_explain_what_exists_and_change_nothing() {
         let store = store();
         let error =
@@ -936,7 +1209,12 @@ mod tests {
                 "create_task",
                 "update_task",
                 "archive_task",
-                "restore_task"
+                "restore_task",
+                "create_project",
+                "create_label",
+                "update_label",
+                "create_module",
+                "update_module"
             ]
         );
 
